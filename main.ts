@@ -1,12 +1,12 @@
 // Lossless PNG squeeze encoder for png-squeeze-01.
 // For each /input/<id>/image.png (a stored RGBA PNG) it writes the smallest PNG it finds to /output/<id>/image.png:
 //   1. colour-type reduction: palette (+tRNS) when at most 256 colours, grey or grey+alpha, RGB (+tRNS colour key), RGBA;
-//   2. filters: fixed None/Paeth, per-row minimum-sum, fewest-distinct-pairs and brute force, each screened by zlib
-//      level 6 (that stream kept as the fallback answer);
+//   2. filters: None and per-row brute force (palettes: None only), each screened by zlib level 6 (that stream kept
+//      as the fallback answer);
 //   3. the leader (and a near-tied runner-up) coded by deflate.ts, an optimal-parsing deflate, kept when smaller and
 //      verified by inflating it back.
 // Each instance runs in its own child process (bounded memory); a failed child is answered here by zlib alone.
-// Deterministic: work is bounded by counts, never by the clock.
+// Deterministic: work is bounded by counts, never by the clock (a budget of work units sized for the 60 s wall).
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -97,17 +97,20 @@ function readPng(buf: Uint8Array): { w: number; h: number; rgba: Uint8Array } {
     const f = raw[y * (stride + 1)];
     const src = y * (stride + 1) + 1;
     const o = y * stride;
-    for (let x = 0; x < stride; x++) {
-      const a = x >= bpp ? px[o + x - bpp] : 0;
-      const b = y > 0 ? px[o + x - stride] : 0;
-      const c = x >= bpp && y > 0 ? px[o + x - stride - bpp] : 0;
-      let p = 0;
-      if (f === 1) p = a;
-      else if (f === 2) p = b;
-      else if (f === 3) p = (a + b) >> 1;
-      else if (f === 4) p = paeth(a, b, c);
-      px[o + x] = (raw[src + x] + p) & 0xff;
-    }
+    const up = o - stride;
+    if (f === 0 || (y === 0 && f === 2)) { px.set(raw.subarray(src, src + stride), o); continue; }
+    if (f === 1 || (y === 0 && f === 4)) {
+      for (let x = 0; x < bpp; x++) px[o + x] = raw[src + x];
+      for (let x = bpp; x < stride; x++) px[o + x] = (raw[src + x] + px[o + x - bpp]) & 0xff;
+    } else if (f === 2) {
+      for (let x = 0; x < stride; x++) px[o + x] = (raw[src + x] + px[up + x]) & 0xff;
+    } else if (f === 3) {
+      for (let x = 0; x < bpp; x++) px[o + x] = (raw[src + x] + (y > 0 ? px[up + x] >> 1 : 0)) & 0xff;
+      for (let x = bpp; x < stride; x++) px[o + x] = (raw[src + x] + ((px[o + x - bpp] + (y > 0 ? px[up + x] : 0)) >> 1)) & 0xff;
+    } else if (f === 4) {
+      for (let x = 0; x < bpp; x++) px[o + x] = (raw[src + x] + px[up + x]) & 0xff;
+      for (let x = bpp; x < stride; x++) px[o + x] = (raw[src + x] + paeth(px[o + x - bpp], px[up + x], px[up + x - bpp])) & 0xff;
+    } else throw new Error('bad filter type ' + f);
   }
   if (ct === 6) return { w, h, rgba: px };
   const rgba = new Uint8Array(w * h * 4);
@@ -180,32 +183,14 @@ function filterRow(t: number, px: Uint8Array, y: number, stride: number, bpp: nu
   }
 }
 
-/** Sum of the filtered bytes read as signed magnitudes (PNG spec 12.8). */
-function minsumCost(r: Uint8Array): number {
-  let s = 0;
-  for (let i = 0; i < r.length; i++) s += r[i] < 128 ? r[i] : 256 - r[i];
-  return s;
-}
-
-/** Distinct neighbouring byte pairs: a proxy for how few distinct LZ77 matches/literals the row needs. */
-function pairsCost(r: Uint8Array, seen: Uint32Array, stamp: number): number {
-  let n = 0;
-  for (let i = 1; i < r.length; i++) {
-    const p = (r[i - 1] << 8) | r[i];
-    if (seen[p] !== stamp) { seen[p] = stamp; n++; }
-  }
-  return n;
-}
-
-type Choice = number | 'minsum' | 'pairs' | 'brute';
+type Choice = number | 'brute';
 
 /** Build raw (filter byte + filtered row) data with the given choice for every row. */
 function buildRaw(px: Uint8Array, w: number, h: number, bpp: number, choice: Choice): Uint8Array {
   const stride = w * bpp;
   const raw = new Uint8Array(h * (stride + 1));
   const trial = [0, 1, 2, 3, 4].map(() => new Uint8Array(stride));
-  const seen = new Uint32Array(65536);
-  let stamp = 0;
+  const row = new Uint8Array(stride + 1);
   for (let y = 0; y < h; y++) {
     const at = y * (stride + 1);
     if (typeof choice === 'number') {
@@ -216,17 +201,11 @@ function buildRaw(px: Uint8Array, w: number, h: number, bpp: number, choice: Cho
     let best = 0, bestCost = Infinity;
     for (let t = 0; t < 5; t++) {
       filterRow(t, px, y, stride, bpp, trial[t]);
-      let cost: number;
-      if (choice === 'minsum') cost = minsumCost(trial[t]);
-      else if (choice === 'pairs') cost = pairsCost(trial[t], seen, ++stamp);
-      else {
-        // brute: deflate the row after the previous 32 KiB already chosen, keep the smallest
-        const ctx = raw.subarray(Math.max(0, at - 32768), at);
-        const row = new Uint8Array(stride + 1);
-        row[0] = t;
-        row.set(trial[t], 1);
-        cost = deflateSync(row, ctx.length ? { level: 4, memLevel: 9, dictionary: ctx } : { level: 4, memLevel: 9 }).length;
-      }
+      // brute: deflate the row after the previous 32 KiB already chosen, keep the smallest
+      const ctx = raw.subarray(Math.max(0, at - 32768), at);
+      row[0] = t;
+      row.set(trial[t], 1);
+      const cost = deflateSync(row, ctx.length ? { level: 4, memLevel: 9, dictionary: ctx } : { level: 4, memLevel: 9 }).length;
       if (cost < bestCost) { bestCost = cost; best = t; }
     }
     raw[at] = best;
@@ -268,11 +247,11 @@ function formsOf(rgba: Uint8Array, n: number): Form[] {
 
   if (!many && !grey) {
     const cols = firstSeen.slice();
-    const lum = (c: number) => { const b = bytesOf(c); return 299 * b[0] + 587 * b[1] + 114 * b[2]; };
     const alphaKey = (c: number) => (c >>> 24) === 255 ? 1 : 0;
+    // unfiltered, a palette's order changes nothing (Huffman codes do not care which index is which), and filtered
+    // palette data never beat unfiltered on the practice set after the optimal coder: one order, one filter
     const orders: [string, (a: number, b: number) => number][] = [
       ['count', (a, b) => counts.get(b)! - counts.get(a)! || a - b],
-      ['lum', (a, b) => lum(a) - lum(b) || a - b],
     ];
     for (const [name, cmp] of orders) {
       // transparent entries first so tRNS stays short
@@ -334,16 +313,16 @@ function formsOf(rgba: Uint8Array, n: number): Form[] {
 const chunkOverhead = (f: Form) => (f.plte ? 12 + f.plte.length : 0) + (f.trns ? 12 + f.trns.length : 0);
 
 const OPT = { maxChain: 32, maxChain2: 32, long: 8, iterations: 10, splitStep: 1024 };
-/** The fewest parse iterations a starved budget still gets. */
-const MIN_ITERATIONS = 3;
+/** Parse iterations every leader gets whatever the budget: the first two carry most of the optimal coder's gain. */
+const MIN_ITERATIONS = 2;
 /**
  * Work budget for the optimal coder over the whole set, in units of raw bytes x (iterations + 4) (the match search
- * costs about four parse iterations). Work is counted, never timed, so two runs write the same bytes. The practice
- * set would use about 297M unbounded; 260M costs it under 500 points of score and keeps the run well inside the wall.
+ * costs about four parse iterations). Work is counted, never timed, so two runs write the same bytes. It is shared
+ * out per raw byte (see squeeze). The practice set's leaders hold 16.6M raw bytes, so the floor alone costs about
+ * 100M units; 108M keeps a single-CPU run of all eight near 25 seconds on the development machine, well inside the
+ * 60-second wall on a slower grader CPU, for about 7,000 points less than the old 260M budget.
  */
-const TOTAL_UNITS = 260_000_000;
-/** What every instance still to come is guaranteed: one run on the largest form at the fewest iterations. */
-const RESERVE_UNITS = 1280 * 720 * 4 * (MIN_ITERATIONS + 4);
+const TOTAL_UNITS = 108_000_000;
 /** How close (as a fraction of the leader's zlib size) a runner-up must be to get the optimal coder too. */
 const NEAR = 0.005;
 /** The same for large inputs (RGB, RGBA), where each run of the optimal coder costs three to four times as much. */
@@ -363,15 +342,19 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
-/** Squeeze one image; the optimal coder may spend up to `allowance` work units. Returns the PNG and the units used. */
-function squeeze(rgba: Uint8Array, w: number, h: number, allowance: number): { png: Uint8Array; units: number } {
+/** What is left of the budget when an instance starts: units and the number of instances after this one. */
+interface Budget { remaining: number; later: number }
+
+/** Squeeze one image (null budget: zlib only). Returns the PNG and the units used. */
+function squeeze(rgba: Uint8Array, w: number, h: number, budget: Budget | null): { png: Uint8Array; units: number } {
   const forms = formsOf(rgba, w * h);
   // stage 1: screen every form x filter choice with zlib at level 6 (its stream kept as a fallback)
   type Cand = { form: Form; choice: Choice; raw: Uint8Array; z: Uint8Array; est: number };
   const cands: Cand[] = [];
   for (const form of forms) {
-    // (a palette's order changes nothing unfiltered: Huffman codes do not care which index is which)
-    const choices: Choice[] = form.ct === 3 ? (form.name === 'pal-count' ? [0, 'brute'] : ['brute']) : [0, 4, 'minsum', 'pairs', 'brute'];
+    // After the optimal coder only None or brute force ever won on the practice set (Paeth, minimum-sum and
+    // distinct-pairs never did), so those two are all that is screened.
+    const choices: Choice[] = form.ct === 3 ? [0] : [0, 'brute'];
     for (const choice of choices) {
       const raw = buildRaw(form.px, w, h, form.bpp, choice);
       const z = new Uint8Array(deflateSync(raw, { level: 6, memLevel: 9 }));
@@ -390,7 +373,12 @@ function squeeze(rgba: Uint8Array, w: number, h: number, allowance: number): { p
   // the leader, and any runner-up whose zlib size is within NEAR of it (zlib's ranking is not the optimal coder's)
   let topk = 0;
   let units = 0;
-  if (allowance > 0) {
+  const bytes = cands[0].raw.length;
+  // this instance's share, assuming each later instance's leader is the largest any can be (RGBA): early instances
+  // stay near the floor and whatever that leaves goes to the last ones
+  const largest = h * (w * 4 + 1);
+  const allowance = budget === null ? 0 : Math.max(0, Math.floor(budget.remaining * bytes / (bytes + budget.later * largest)));
+  if (budget !== null) {
     topk = 1;
     const near = cands[0].raw.length <= 1_000_000 ? NEAR : NEAR_LARGE;
     while (topk < cands.length && cands[topk].est <= cands[0].est * (1 + near)) topk++;
@@ -398,10 +386,10 @@ function squeeze(rgba: Uint8Array, w: number, h: number, allowance: number): { p
   cands.length = Math.min(cands.length, topk); // free the losers' buffers
   for (let r = 0; r < topk; r++) {
     const c = cands[r];
-    const left = allowance - units;
-    let iterations = OPT.iterations;
-    if (r > 0 && left < c.raw.length * (iterations + 4)) break; // a runner-up only on a full budget
-    if (r === 0) iterations = Math.max(MIN_ITERATIONS, Math.min(iterations, Math.floor(left / c.raw.length) - 4));
+    // what is left, split evenly over the candidates still to code; a runner-up only if its share pays the floor
+    const share = Math.floor((allowance - units) / (topk - r));
+    if (r > 0 && share < c.raw.length * (MIN_ITERATIONS + 4)) break;
+    const iterations = Math.max(MIN_ITERATIONS, Math.min(OPT.iterations, Math.floor(share / c.raw.length) - 4));
     units += c.raw.length * (iterations + 4);
     const z = zlibOptimal(c.raw, { ...OPT, iterations });
     mem('opt');
@@ -414,12 +402,12 @@ function squeeze(rgba: Uint8Array, w: number, h: number, allowance: number): { p
   return { png: best, units };
 }
 
-/** Answer one instance with up to `allowance` work units for the optimal coder (0: zlib only). Returns units used. */
-function answer(id: string, allowance: number): number {
+/** Answer one instance (null budget: zlib only). Returns the units used. */
+function answer(id: string, budget: Budget | null): number {
   const src = new Uint8Array(readFileSync(join(IN, id, 'image.png')));
   const { w, h, rgba } = readPng(src);
   mem('decoded');
-  const r = squeeze(rgba, w, h, allowance);
+  const r = squeeze(rgba, w, h, budget);
   let png = r.png;
   // safety net: decode our own output; fall back to a plain RGBA encoding if anything is off
   const back = readPng(png);
@@ -434,8 +422,8 @@ function answer(id: string, allowance: number): number {
 }
 
 if (process.argv[2] !== undefined) {
-  // child: one instance, its allowance from the parent; report the units used on stdout
-  const used = answer(process.argv[2], Number(process.argv[3]));
+  // child: one instance, its budget from the parent; report the units used on stdout
+  const used = answer(process.argv[2], { remaining: Number(process.argv[3]), later: Number(process.argv[4]) });
   process.stdout.write(`UNITS ${used}\n`);
 } else {
   // Each instance in a fresh child process, so one image's memory never adds to the next one's peak. A child that
@@ -443,15 +431,14 @@ if (process.argv[2] !== undefined) {
   const ids = readdirSync(IN).sort();
   let remaining = TOTAL_UNITS;
   ids.forEach((id, k) => {
-    // what the later instances' reserve leaves, and never less than an even share of what is left
     const later = ids.length - 1 - k;
-    const allowance = Math.max(0, Math.floor(remaining / (later + 1)), remaining - RESERVE_UNITS * later);
-    const r = spawnSync(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), id, String(allowance)], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const args = [fileURLToPath(import.meta.url), id, String(Math.max(0, remaining)), String(later)];
+    const r = spawnSync(process.execPath, [...process.execArgv, ...args], { stdio: ['ignore', 'pipe', 'inherit'] });
     const m = /UNITS (\d+)/.exec(r.stdout?.toString() ?? '');
     if (r.status !== 0 || !m) {
       if (VERBOSE) console.error(`${id}: child failed (${r.status} ${r.signal}), zlib fallback`);
-      answer(id, 0);
-      remaining -= allowance;
+      answer(id, null);
+      remaining -= Math.floor(remaining / (later + 1)); // whatever it spent before failing, charge it a share
     } else remaining -= Number(m[1]);
   });
 }
